@@ -1515,7 +1515,11 @@ def read_client_study_status(client_id: int):
                               "(run sql/study_patch_2026-11-27_couple_consent.sql)")
     return {"clientId": client_id, "inStudy": row is not None,
             "studyStartAt": row.Study_Start_At if row else None,
-            "coupleConsentAt": consent_at}
+            "coupleConsentAt": consent_at,
+            # The events endpoints send each partner only their own events and
+            # the other partner's shared ones (see _study_partner_view). The app
+            # uses this to drop unshared partner rows it saved before.
+            "partnerSharedOnly": row is not None}
 
 class StudyEntryIn(BaseModel):
     # IsClient1 and RiskTier are still accepted so the current app keeps
@@ -1543,6 +1547,38 @@ def _caller_partner(request: Request, cursor, client_id: int) -> Optional[int]:
         "FROM Client WHERE Id = ?", email, email, client_id)
     row = cursor.fetchone()
     return int(row.Partner) if row and row.Partner is not None else None
+
+
+# Consent B1: in a study couple each partner sees only their own events and
+# the events the other partner chose to share (IsShared). Scores, affect and
+# flags of unshared events are never sent to the other partner's device.
+# Applies to every event of a study couple, including events from before the
+# study started, and keeps applying after withdrawal (dbo.vw_Study_Couple
+# keeps a couple listed once its links are deleted). Therapists and admins
+# are not partners, so they still see every event.
+_OWN_OR_SHARED = {1: "(IsClient1 = 1 OR IsShared = 1)", 2: "(IsClient2 = 1 OR IsShared = 1)"}
+
+def _study_partner_view(request: Request, cursor, client_id: int) -> Optional[int]:
+    """1 or 2 when the caller is that partner of a study couple, so the other
+    partner's unshared events must be left out; None when nothing is hidden."""
+    me = _caller_partner(request, cursor, client_id)
+    if me is None:
+        return None
+    try:
+        cursor.execute("SELECT 1 FROM dbo.vw_Study_Couple WHERE ClientId = ?", client_id)
+        return me if cursor.fetchone() else None
+    except pyodbc.Error:
+        # Fail closed: hiding a partner's unshared scores from a non-study
+        # couple is harmless; showing them to a study couple is not.
+        log_study.exception("partner view: dbo.vw_Study_Couple unavailable; hiding unshared partner events")
+        return me
+
+def _hidden_from(me: Optional[int], is_client1, is_client2, is_shared) -> bool:
+    """True when partner `me` of a study couple may not see this event."""
+    if me is None:
+        return False
+    own = bool(is_client1) if me == 1 else bool(is_client2)
+    return not (own or bool(is_shared))
 
 @app.post("/clients/{client_id}/study-entries")
 def ingest_study_entry(client_id: int, entry: StudyEntryIn, request: Request):
@@ -1766,6 +1802,7 @@ def create_event(event: EventCreate, request: Request):
 
 @app.get("/events/", response_model=List[Event])
 def read_events(
+    request: Request,
     client_id: Optional[int] = Query(None, description="Filter by client ID"),
     start_date: Optional[datetime] = Query(None, description="Filter events from this date"),
     end_date: Optional[datetime] = Query(None, description="Filter events until this date"),
@@ -1786,6 +1823,9 @@ def read_events(
         if client_id is not None:
             query += " AND ClientId = ?"
             params.append(client_id)
+            me = _study_partner_view(request, cursor, client_id)
+            if me is not None:
+                query += " AND " + _OWN_OR_SHARED[me]
 
         if start_date is not None:
             query += " AND EventDate >= ?"
@@ -1824,7 +1864,7 @@ def read_events(
         ]
 
 @app.get("/events/{event_id}", response_model=Event)
-def read_event(event_id: int):
+def read_event(event_id: int, request: Request):
     """Get a specific event by ID"""
     with get_db_connection() as conn:
         cursor = conn.cursor()
@@ -1836,6 +1876,10 @@ def read_event(event_id: int):
         )
         row = cursor.fetchone()
         if not row:
+            raise HTTPException(status_code=404, detail="Event not found")
+        # The other partner's unshared event: answer as if it didn't exist.
+        me = _study_partner_view(request, cursor, row.ClientId)
+        if _hidden_from(me, row.IsClient1, row.IsClient2, row.IsShared):
             raise HTTPException(status_code=404, detail="Event not found")
         return {
             "Id": row.Id,
@@ -1864,8 +1908,14 @@ def update_event(event_id: int, event: EventUpdate, request: Request):
     with get_db_connection() as conn:
         cursor = conn.cursor()
 
-        cursor.execute("SELECT * FROM Event WHERE Id = ?", event_id)
-        if not cursor.fetchone():
+        cursor.execute("SELECT ClientId, IsClient1, IsClient2, IsShared FROM Event WHERE Id = ?", event_id)
+        current = cursor.fetchone()
+        if not current:
+            raise HTTPException(status_code=404, detail="Event not found")
+        # A study partner can't read the other partner's unshared event, so
+        # they can't change it either (the app only updates shared ones).
+        me = _study_partner_view(request, cursor, current.ClientId)
+        if _hidden_from(me, current.IsClient1, current.IsClient2, current.IsShared):
             raise HTTPException(status_code=404, detail="Event not found")
 
         updates = []
@@ -1882,7 +1932,7 @@ def update_event(event_id: int, event: EventUpdate, request: Request):
             )
             conn.commit()
 
-        return read_event(event_id)
+        return read_event(event_id, request)
 
 @app.delete("/events/{event_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_event(event_id: int):
@@ -1937,6 +1987,7 @@ def read_therapist_clients(
 @app.get("/clients/{client_id}/events", response_model=List[Event])
 def read_client_events(
     client_id: int,
+    request: Request,
     start_date: Optional[datetime] = Query(None, description="Filter events from this date"),
     end_date: Optional[datetime] = Query(None, description="Filter events until this date"),
     skip: int = Query(0, ge=0, description="Number of records to skip"),
@@ -1957,6 +2008,10 @@ def read_client_events(
             FROM Event WHERE ClientId = ?
         """
         params = [client_id]
+
+        me = _study_partner_view(request, cursor, client_id)
+        if me is not None:
+            query += " AND " + _OWN_OR_SHARED[me]
 
         if start_date is not None:
             query += " AND EventDate >= ?"
